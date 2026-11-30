@@ -181,3 +181,26 @@
   verification. Journal checks are consistency checks, not cryptographic
   authentication of arbitrary, self-consistent edits. No new dependency, journal
   version, writer format or automatic migration is introduced.
+
+## 10. Opt-in automatic decisions on Linux (2026-12-01)
+
+- `./bootstrap.sh` passed ASDF assertions and built the executable with SBCL
+  2.6.9 and pinned `.deps/`. `sh -n bootstrap.sh`, `sh -n formal/run.sh`, and
+  `git diff --check` passed.
+- All 92 Python tests passed in the detached worktree, including 11 automatic
+  decision regressions. The transient user service runs the descendant-PID
+  assertions outside the runner's subreaper ancestry. It retains PATH for `rg`.
+
+  ```sh
+  systemd-run --user --wait --pipe --collect --setenv=PATH="$PATH" \
+    --setenv=PYTHONDONTWRITEBYTECODE=1 --working-directory="$PWD" \
+    /usr/bin/python3 -m unittest -v integration core_integration test_cli_astra \
+    workflow_regressions workflow_arithmetic journal_regressions auto_regressions
+  ```
+
+- `sh formal/run.sh` exited `1` with
+  `Required tool not found: sany (see formal/README.md)`.
+- `command -v mutator` exited `1`. Four manually seeded mutations in isolated
+  scratch copies all failed their focused CLI regression. The mutations ignored
+  tolerance and failed checks, bypassed intent recovery, or let the batch resume
+  after source drift.

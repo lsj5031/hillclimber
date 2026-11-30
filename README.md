@@ -55,7 +55,7 @@ hillclimber status --context --json
 ```
 
 The six commands are `init`, `begin`, `run`, `decide`, `status`, `recover`.
-`init` requires a clean, committed worktree on an attached branch.
+`init` requires a clean, committed worktree.
 Use `--project PATH` to target an exact worktree root and `--json` for
 versioned, machine-readable stdout. Run `status --context --json` to resume.
 All tests create disposable repositories under `scratch/`; they do not touch
@@ -67,6 +67,31 @@ Linux support. Evaluator protection is cooperative, not a sandbox. A shell
 script can deliberately write outside scope or detach a descendant; only
 ordinary process-group descendants are cleaned up. Journal fsync and tested
 process-crash recovery do not guarantee arbitrary power-loss durability.
+
+## Automatic decisions
+
+After `run --baseline`, use `begin` and edit the declared scope as usual.
+Then run `hillclimber run --auto --repeat 3 --json` to measure and decide
+under one project lock. `--baseline` and `--auto` are mutually exclusive.
+Plain `run` still leaves the candidate pending for `decide`.
+
+`run --auto` keeps a changed candidate only if every sample passes and the
+median beats the accepted best by more than the configured absolute tolerance.
+It discards ties, regressions, improvements at or below tolerance, candidates
+without changes, and ordinary measurement failures such as a failed check,
+missing metric, or timeout. Discard restores tracked scope paths and backs up
+new files in `.auto/recovery/`.
+
+Both resolved decisions exit `0`. The result includes `candidate`, `decision`
+(`keep` or `discard`), `head`, `recovery` (path or `null`), `next`, and `score`
+(the measured median, or `null` if measurement failed). Precondition and
+integrity errors use their existing exit codes. Evaluator exit `126` or `127`
+and unexpected evaluator signals are treated as execution errors and exit `5`.
+Ctrl-C exits `130` and SIGTERM exits `143`. Errors and cancellation before
+decision intent leave edits pending, and started executions consume budget.
+After an interrupted measurement, run `recover` and inspect `status`.
+Once intent is recorded, `recover` or another `run --auto` finishes that
+decision using the journal, with no additional execution budget.
 
 ## License and acknowledgments
 

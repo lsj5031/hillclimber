@@ -28,6 +28,7 @@ Each experiment (caller edits; hillclimber measures and decides):
 You supply hypotheses and source edits; it does not supervise or edit your code.
 
 Sequence: init -> run --baseline -> begin -> edit -> run -> decide -> repeat.
+Use run --auto to measure and decide in one command.
 Use status to resume; recover after an interrupted run or decision.
 
 ")
@@ -59,14 +60,22 @@ No overwrite. Each benchmark invocation (including failures) costs one run.
 Defaults: unit=unit, tolerance=0 (absolute, strict improvement).
 Example: hillclimber init --name Demo --metric elapsed_ms --direction lower --scope src --max-runs 12 --benchmark bench.sh
 Exit: 0, 2 invalid, 3 dirty/existing session, 5 Git/storage.")
-   (cons "run" "run [--baseline] [--repeat N] [--timeout SECONDS]
+   (cons "run" "run [--baseline | --auto] [--repeat N] [--timeout SECONDS]
 Baseline requires clean source and no earlier baseline. Candidate run requires begin.
 Defaults: repeat=1, timeout=120 seconds per benchmark/check.
 Each invocation consumes one budget even on failure/interrupt; no implicit retry.
-Stores bounded (65536 bytes per stream) logs and score or null; checks must pass.
-Failed runs exit 4; retry run or discard. Baseline must pass before begin.
+Stores bounded (65536 bytes per stream) logs and score or null.
+Without --auto, failed measurements exit 4 and passing candidates await decide.
+With --auto, keep changed source only when every sample passes and the median
+beats best by more than tolerance. Otherwise discard, including ordinary failures.
+Both decisions exit 0 after resolution and return candidate, decision, head,
+recovery, next and score (null without an aggregate). Existing decision intent
+is recovered without new measurements. Use recover after an interrupted execution.
+Cancellation before intent, drift and infrastructure errors leave edits pending.
 Example: hillclimber run --baseline --repeat 3
-Exit: 0, 2 invalid, 3 precondition/budget, 4 measurement, 5 storage.")
+Example: hillclimber run --auto --repeat 3
+Exit: 0, 2 invalid, 3 precondition/budget, 4 measurement/aggregate error,
+5 Git/storage/execution error, 130 interrupt, 143 SIGTERM.")
    (cons "begin" "begin --hypothesis TEXT
 Requires successful baseline, no pending candidate, clean worktree/index and unchanged
 branch/evaluator/HEAD. Persists candidate ID and accepted HEAD; makes no code edits.
@@ -109,7 +118,7 @@ Exit: 0, 3 precondition/drift, 5 ambiguous Git/storage.")))
     "--benchmark" "--check" "--input" "--unit" "--tolerance" "--repeat"
     "--timeout" "--hypothesis" "--reason" "--history"))
 (defparameter *flag-options*
-  '("--help" "--json" "--version" "--baseline" "--context"))
+  '("--help" "--json" "--version" "--baseline" "--auto" "--context"))
 (defun parse-args (args)
   (let ((positionals nil) (options nil) (flag-help nil) (flag-json nil) (flag-version nil)
         (project nil))
@@ -118,7 +127,7 @@ Exit: 0, 3 precondition/drift, 5 ambiguous Git/storage.")))
                ((equal word "--help") (setf flag-help t))
                ((equal word "--json") (setf flag-json t))
                ((equal word "--version") (setf flag-version t))
-               ((member word '("--baseline" "--context") :test #'equal)
+               ((member word '("--baseline" "--auto" "--context") :test #'equal)
                 (push (cons word t) options))
                ((member word *value-options* :test #'equal)
                 (when (or (null args)
@@ -137,7 +146,7 @@ Exit: 0, 3 precondition/drift, 5 ambiguous Git/storage.")))
   (let ((valid (cdr (assoc command
                            '(("init" . ("--name" "--metric" "--direction" "--scope" "--max-runs"
                                         "--benchmark" "--check" "--input" "--unit" "--tolerance"))
-                             ("run" . ("--baseline" "--repeat" "--timeout"))
+                             ("run" . ("--baseline" "--auto" "--repeat" "--timeout"))
                              ("begin" . ("--hypothesis"))
                              ("decide" . ("--reason"))
                              ("status" . ("--history" "--context"))
@@ -197,6 +206,9 @@ Exit: 0, 3 precondition/drift, 5 ambiguous Git/storage.")))
       (fail "arguments" "Unexpected or missing positional arguments."
             (format nil "See hillclimber ~a --help." command) 2))
     (allowed-options command options)
+    (when (and (option options "--baseline") (option options "--auto"))
+      (fail "arguments" "run --baseline and --auto are mutually exclusive."
+            "See run --help." 2))
     (let ((root (root-path (or project (uiop:getcwd)))))
       (if (equal command "init")
           (initialize root options)
@@ -210,9 +222,11 @@ Exit: 0, 3 precondition/drift, 5 ambiguous Git/storage.")))
                            ((equal command "begin")
                             (begin-candidate root (option options "--hypothesis")))
                            ((equal command "run")
-                            (measure root (option options "--baseline")
-                                     (int-option (option options "--repeat" "1") "--repeat")
-                                     (int-option (option options "--timeout" "120") "--timeout")))
+                            (let ((repeat (int-option (option options "--repeat" "1") "--repeat"))
+                                  (timeout (int-option (option options "--timeout" "120") "--timeout")))
+                              (if (option options "--auto")
+                                  (run-auto root repeat timeout)
+                                  (measure root (option options "--baseline") repeat timeout))))
                            ((equal command "decide")
                             (decision root (second positionals) (option options "--reason")))
                            ((equal command "recover") (recover-session root)))))))))))

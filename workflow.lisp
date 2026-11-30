@@ -152,7 +152,14 @@
   ;; Deterministic process-crash injection for disposable integration fixtures.
   (when (equal (uiop:getenv "HILLCLIMBER_TEST_CRASH") point)
     (sb-posix:_exit 86)))
-(defun measure (root baseline repeat timeout)
+(defun auto-process-required (process label)
+  (let ((exit (field process "exit")))
+    (when (and (eq (field process "timeout") yason:false)
+               (member exit '(:null 126 127)))
+      (fail "execution-error" (format nil "~a could not execute or exited by signal." label)
+            "Inspect .auto/runs logs and the evaluator environment before retrying." 5))))
+
+(defun measure (root baseline repeat timeout &key automatic)
   (let* ((session (load-session root)) (state (state root))
          (pending (field state "pending")) (budget (field session "budget")))
     (verify-session root session state)
@@ -170,7 +177,8 @@
                               (field state "runs") budget repeat)
             "Use status; discard or decide on existing measured evidence."))
     (when baseline (clean-required root))
-    (let* ((entries (unless baseline (scoped-changes root (coerce (field session "scope") 'list))))
+    (let* ((scope (coerce (field session "scope") 'list))
+           (entries (unless baseline (scoped-changes root scope)))
            (source (fingerprint root entries))
            (results nil))
       (dotimes (j repeat)
@@ -213,6 +221,13 @@
                                "error" (or problem (unless stable "Evaluator changed during measurement") :null)
                                "at" (timestamp))))
               (append-event root entry) (push entry results)
+              (when automatic
+                (auto-process-required benchmark "Benchmark")
+                (auto-process-required checks "Checks")
+                (verify-session root session state :protected (not stable))
+                (unless (same-json source (fingerprint root (scoped-changes root scope)))
+                  (fail "source-drift" "Source changed during measurement."
+                        "Inspect candidate changes and evaluator logs before retrying.")))
               (unless pass (return))))))
       (setf results (nreverse results))
       (multiple-value-bind (score mad aggregates missing)
@@ -237,10 +252,11 @@
                                         "samples" (arr (mapcar (lambda (x) (field x "score")) results))
                                         "metrics" aggregates "secondary_missing" missing
                                         "at" (timestamp))))
-              (if score
-                  (obj "score" score "mad" mad "samples" (length results) "next" "decide keep|discard --reason")
-                  (fail "measurement-failed" "Benchmark, primary metric, or checks failed; score is missing."
-                        "Inspect .auto/runs logs; fix and retry run, or decide discard." 4))))))))
+              (when (and (not score) (not automatic))
+                (fail "measurement-failed" "Benchmark, primary metric, or checks failed; score is missing."
+                      "Inspect .auto/runs logs; fix and retry run, or decide discard." 4))
+              (obj "score" (or score :null) "mad" (or mad :null)
+                   "samples" (length results) "next" "decide keep|discard --reason")))))))
 
 (defun begin-candidate (root hypothesis)
   (unless (and hypothesis (plusp (length hypothesis)))
@@ -259,14 +275,17 @@
                                "protected" (field session "fingerprint") "at" (timestamp)))
       (obj "candidate" id "next" "Edit only scope paths, then run."))))
 
-(defun valid-keep (session st entry)
+(defun improved-p (session st entry)
   (let* ((score (real-field entry "score")) (best (field st "best"))
          (delta (and score (if (equal (field session "direction") "lower")
                                (- (rational best) (rational score))
                                (- (rational score) (rational best))))))
-    (unless (and score (> delta (rational (field session "tolerance"))))
-      (fail "not-improved" "Candidate has no passing score beyond absolute tolerance."
-            "Run again or decide discard; failures never have score."))))
+    (and score (> delta (rational (field session "tolerance"))))))
+
+(defun valid-keep (session st entry)
+  (unless (improved-p session st entry)
+    (fail "not-improved" "Candidate has no passing score beyond absolute tolerance."
+          "Run again or decide discard; failures never have score.")))
 
 (defun decision (root action reason)
   (choice action '("keep" "discard") "Decision")
@@ -304,6 +323,32 @@
         (append-event root intent)
         (test-crash "after-intent")
         (apply-decision root session intent)))))
+
+(defun run-auto (root repeat timeout)
+  (let* ((session (load-session root)) (st (state root))
+         (attempt (field st "attempt"))
+         (result
+           (cond
+             ((not (eq (field st "intent") :null))
+              (verify-session root session st)
+              (recover-session root))
+             ((equal (field attempt "type") "attempt-start")
+              (fail "run-pending" "A started execution has no recorded result."
+                    "Run recover and inspect the candidate before retrying."))
+             (t
+              (measure root nil repeat timeout :automatic t)
+              (setf st (state root) attempt (field st "attempt"))
+              (cond
+                ((not (equal (field attempt "type") "aggregate"))
+                 (decision root "discard" "Benchmark, primary metric, or checks failed"))
+                ((zerop (length (field attempt "source")))
+                 (decision root "discard" "No candidate changes"))
+                ((improved-p session st attempt)
+                 (decision root "keep" "Measured improvement beyond tolerance"))
+                (t (decision root "discard" "No measured improvement beyond tolerance")))))))
+    (setf (gethash "score" result)
+          (if (equal (field attempt "type") "aggregate") (field attempt "score") :null))
+    result))
 
 (defun target-paths (intent)
   (map 'list (lambda (e) (field e "path")) (field intent "source")))
